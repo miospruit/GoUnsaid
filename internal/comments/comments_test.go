@@ -27,7 +27,7 @@ func TestHideMoveRestore(t *testing.T) {
 	var diagnostics bytes.Buffer
 	run := func(command string) {
 		t.Helper()
-		if err := Run(root, command, &diagnostics); err != nil {
+		if err := Run(root, command, "", &diagnostics); err != nil {
 			t.Fatalf("%s: %v\n%s", command, err, &diagnostics)
 		}
 	}
@@ -59,7 +59,7 @@ func TestHideMoveRestore(t *testing.T) {
 	const destination = "package storage\n\n"
 	const replacement = "// Save has replacement documentation.\n"
 	write("save.go", destination+replacement+method)
-	if err := Run(root, "restore", &diagnostics); err == nil ||
+	if err := Run(root, "restore", "", &diagnostics); err == nil ||
 		!strings.Contains(diagnostics.String(), "already has different documentation") ||
 		read("save.go") != destination+replacement+method || read(backupName) != backup {
 		t.Fatalf("restore did not preserve the conflict: %v\n%s", err, &diagnostics)
@@ -73,5 +73,53 @@ func TestHideMoveRestore(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, backupName)); !os.IsNotExist(err) {
 		t.Fatalf("expected backup to be removed after restore, got %v", err)
+	}
+}
+
+func TestToggleWithDeletedDeclaration(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, text string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const header = "package demo\n\n"
+	const kept = "// Keep remains.\nfunc Keep() {}\n"
+	const deleted = "\n// Delete will be removed.\nfunc Delete() {}\n"
+	write("go.mod", "module example.com/demo\n")
+	write("demo.go", header+kept+deleted)
+
+	var diagnostics bytes.Buffer
+	toggle := func() error { return Run(root, "toggle", "", &diagnostics) }
+	if err := toggle(); err != nil {
+		t.Fatal(err)
+	}
+	write("demo.go", header+"func Keep() {}\n")
+	if err := toggle(); err == nil || !strings.Contains(diagnostics.String(), "Delete: declaration not found") {
+		t.Fatalf("expected a missing declaration diagnostic, got %v\n%s", err, &diagnostics)
+	}
+	saved, err := readBackup(filepath.Join(root, backupName), defaultWorkers)
+	if err != nil || len(saved) != 1 || saved[0].Declaration != "Delete" {
+		t.Fatalf("expected only Delete to remain in the backup, got %v, %v", saved, err)
+	}
+	if err := toggle(); err == nil {
+		t.Fatal("expected toggle to retry restore with the remaining entry")
+	}
+	got, err := os.ReadFile(filepath.Join(root, "demo.go"))
+	if err != nil || string(got) != header+kept {
+		t.Fatalf("expected restored comment to remain, got %q, %v", got, err)
+	}
+
+	write("demo.go", header+kept+"\nfunc Delete() {}\n")
+	if err := toggle(); err != nil {
+		t.Fatal(err)
+	}
+	got, err = os.ReadFile(filepath.Join(root, "demo.go"))
+	if err != nil || string(got) != header+kept+deleted {
+		t.Fatalf("expected both comments restored, got %q, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, backupName)); !os.IsNotExist(err) {
+		t.Fatalf("expected backup to be removed, got %v", err)
 	}
 }

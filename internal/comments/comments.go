@@ -1,59 +1,125 @@
-// Package comments hides and restores documentation comments in a Go module.
 package comments
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 )
 
-const backupName = ".go-comments.json"
-
-type savedComment struct {
-	identity
-	Text string `json:"text"`
-}
-
-// Run executes hide or restore in root and sends unresolved entries to diagnostics.
-func Run(root, command string, diagnostics io.Writer) (err error) {
+// Run executes hide, restore, or toggle in root and sends unresolved entries to diagnostics.
+func Run(root, command, dir string, diagnostics io.Writer) (err error) {
 	root = filepath.Clean(root)
 	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
 		return fmt.Errorf("run from the Go module root: %w", err)
 	}
 	lock := filepath.Join(root, backupName+".lock")
-	if err := os.Mkdir(lock, 0700); err != nil {
+	if err := os.Mkdir(lock, 0o700); err != nil {
 		return fmt.Errorf("acquire %s: %w", lock, err)
 	}
 	defer func() { err = errors.Join(err, os.Remove(lock)) }()
 
+	selected, err := parseScope(dir)
+	if err != nil {
+		return err
+	}
+	module, err := modulePath(root)
+	if err != nil {
+		return err
+	}
+	cfg, err := readConfig(root, dir == "")
+	if err != nil {
+		return err
+	}
 	backup := filepath.Join(root, backupName)
-	saved, err := readBackup(backup)
+	saved, err := readBackup(backup, cfg.Workers)
 	if err != nil {
 		return err
 	}
-	if command == "restore" && len(saved) == 0 {
-		return nil
+
+	inScope := func(key identity) bool {
+		dir, belongs := packageDir(module, key.Package)
+		return selected.dir == "" || (belongs && selected.includes(dir))
 	}
-	index, err := scan(root)
-	if err != nil {
-		return err
+	policy := func(key identity) visibility {
+		dir, belongs := packageDir(module, key.Package)
+		if !belongs {
+			return ""
+		}
+		return cfg.visibility(dir)
 	}
-	switch command {
-	case "hide":
-		return hide(backup, saved, index, diagnostics)
-	case "restore":
-		return restore(backup, saved, index, diagnostics)
-	default:
+	if command == "toggle" {
+		command = "hide"
+		for _, entry := range saved {
+			if inScope(entry.identity) && policy(entry.identity) == "" {
+				command = "restore"
+				break
+			}
+		}
+	}
+	if command != "hide" && command != "restore" {
 		return fmt.Errorf("unknown command %q", command)
 	}
+	action := func(dir string) string {
+		switch cfg.visibility(dir) {
+		case alwaysShow:
+			return "restore"
+		case neverShow:
+			return "hide"
+		default:
+			return command
+		}
+	}
+	restoreSelected := func(key identity) bool {
+		if !inScope(key) {
+			return false
+		}
+		dir, belongs := packageDir(module, key.Package)
+		if !belongs {
+			return command == "restore"
+		}
+		return action(dir) == "restore"
+	}
+	restoreNeeded := slices.ContainsFunc(saved, func(entry savedComment) bool {
+		return restoreSelected(entry.identity)
+	})
+	if command == "restore" && !restoreNeeded && len(cfg.Rules) == 0 {
+		return nil
+	}
+	index, err := scan(root, module, selected, cfg.Workers, func(dir string) bool {
+		return restoreNeeded || action(dir) == "hide"
+	})
+	if err != nil {
+		return err
+	}
+	var toHide map[identity][]declaration
+	if !restoreNeeded {
+		toHide = index
+	} else if len(cfg.Rules) != 0 {
+		toHide = make(map[identity][]declaration)
+		for key, decls := range index {
+			dir, _ := packageDir(module, key.Package)
+			if action(dir) == "hide" {
+				toHide[key] = decls
+				delete(index, key)
+			}
+		}
+	}
+	if len(toHide) != 0 {
+		saved, err = hide(backup, saved, toHide, cfg.Workers, diagnostics)
+		if err != nil {
+			return err
+		}
+	}
+	if restoreNeeded {
+		return restore(backup, saved, index, restoreSelected, cfg.Workers, diagnostics)
+	}
+	return nil
 }
 
-func hide(backup string, saved []savedComment, index map[identity][]declaration, diagnostics io.Writer) error {
+func hide(backup string, saved []savedComment, index map[identity][]declaration, workers int, diagnostics io.Writer) ([]savedComment, error) {
 	previous := make(map[identity]string, len(saved))
 	for _, entry := range saved {
 		previous[entry.identity] = entry.Text
@@ -87,16 +153,21 @@ func hide(backup string, saved []savedComment, index map[identity][]declaration,
 	}
 	if len(saved) != originalCount {
 		if err := writeBackup(backup, saved); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return errors.Join(writeFiles(files), unresolvedError(unresolved))
+	return saved, errors.Join(writeFiles(files, workers), unresolvedError(unresolved))
 }
 
-func restore(backup string, saved []savedComment, index map[identity][]declaration, diagnostics io.Writer) error {
+func restore(backup string, saved []savedComment, index map[identity][]declaration, selected func(identity) bool, workers int, diagnostics io.Writer) error {
 	var files []*sourceFile
 	var remaining []savedComment
+	unresolved := 0
 	for _, entry := range saved {
+		if !selected(entry.identity) {
+			remaining = append(remaining, entry)
+			continue
+		}
 		matches := index[entry.identity]
 		switch {
 		case len(matches) == 0:
@@ -118,8 +189,9 @@ func restore(backup string, saved []savedComment, index map[identity][]declarati
 			}
 		}
 		remaining = append(remaining, entry)
+		unresolved++
 	}
-	if err := writeFiles(files); err != nil {
+	if err := writeFiles(files, workers); err != nil {
 		return err
 	}
 	if len(remaining) == 0 {
@@ -130,7 +202,7 @@ func restore(backup string, saved []savedComment, index map[identity][]declarati
 			return err
 		}
 	}
-	return unresolvedError(len(remaining))
+	return unresolvedError(unresolved)
 }
 
 func sortedKeys(index map[identity][]declaration) []identity {
@@ -152,23 +224,6 @@ func sortedKeys(index map[identity][]declaration) []identity {
 	return keys
 }
 
-func queue(files []*sourceFile, file *sourceFile, change edit) []*sourceFile {
-	if len(file.edits) == 0 {
-		files = append(files, file)
-	}
-	file.edits = append(file.edits, change)
-	return files
-}
-
-func writeFiles(files []*sourceFile) error {
-	for _, file := range files {
-		if err := file.write(); err != nil {
-			return fmt.Errorf("write %s: %w", file.path, err)
-		}
-	}
-	return nil
-}
-
 func report(out io.Writer, key identity, reason string) {
 	fmt.Fprintf(out, "%s (%s) %s: %s\n", key.Package, key.PackageName, key.Declaration, reason)
 }
@@ -178,51 +233,4 @@ func unresolvedError(count int) error {
 		return nil
 	}
 	return fmt.Errorf("%d unresolved declaration(s); see diagnostics and %s", count, backupName)
-}
-
-func readBackup(name string) ([]savedComment, error) {
-	data, err := os.ReadFile(name)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var saved []savedComment
-	if err := json.Unmarshal(data, &saved); err != nil {
-		return nil, fmt.Errorf("read %s: %w", name, err)
-	}
-	seen := make(map[identity]bool, len(saved))
-	for _, entry := range saved {
-		if entry.Package == "" || entry.PackageName == "" || entry.Declaration == "" ||
-			!validDoc(entry.Text) || seen[entry.identity] {
-			return nil, fmt.Errorf("%s has an invalid or duplicate entry for %v", name, entry.identity)
-		}
-		seen[entry.identity] = true
-	}
-	return saved, nil
-}
-
-func writeBackup(name string, saved []savedComment) error {
-	data, err := json.MarshalIndent(saved, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeAtomic(name, append(data, '\n'), 0600)
-}
-
-func writeAtomic(name string, data []byte, mode fs.FileMode) error {
-	temp, err := os.CreateTemp(filepath.Dir(name), ".comments-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temp.Name())
-
-	_, writeErr := temp.Write(data)
-	modeErr := temp.Chmod(mode)
-	syncErr := temp.Sync()
-	if err := errors.Join(writeErr, modeErr, syncErr, temp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(temp.Name(), name)
 }

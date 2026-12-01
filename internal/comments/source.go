@@ -11,7 +11,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -32,43 +31,45 @@ type declaration struct {
 	protected bool
 }
 
-type sourceFile struct {
-	path  string
-	data  []byte
-	edits []edit
-}
-
-type edit struct {
-	start, end int
-	text       string
-}
-
 var moduleLine = regexp.MustCompile(`(?m)^\s*module[ \t]+("[^"\r\n]*"|[^ \t\r\n]+)`)
 var directive = regexp.MustCompile(`(?m)^[ \t*]*(?:[a-z][a-z0-9_-]*:[a-z0-9_-]+|nolint\b|noinspection\b|line[ \t]+|extern[ \t]+|export[ \t]+|[+]build[ \t]+|[+]k8s:|#cgo\b)`)
 
-func scan(root string) (map[identity][]declaration, error) {
+func modulePath(root string) (string, error) {
 	data, err := os.ReadFile(filepath.Join(root, "go.mod"))
 	if err != nil {
-		return nil, fmt.Errorf("read go.mod from module root: %w", err)
+		return "", fmt.Errorf("read go.mod from module root: %w", err)
 	}
 	match := moduleLine.FindSubmatch(data)
 	if match == nil {
-		return nil, fmt.Errorf("go.mod has no module path")
+		return "", fmt.Errorf("go.mod has no module path")
 	}
 	module := string(match[1])
 	if strings.HasPrefix(module, "\"") {
 		module, err = strconv.Unquote(module)
 		if err != nil {
-			return nil, fmt.Errorf("read module path: %w", err)
+			return "", fmt.Errorf("read module path: %w", err)
 		}
 	}
 
-	index := make(map[identity][]declaration)
-	err = filepath.WalkDir(root, func(name string, entry fs.DirEntry, walkErr error) error {
+	return module, nil
+}
+
+func scan(root, module string, selected scope, workers int, include func(string) bool) (map[identity][]declaration, error) {
+	type input struct{ name, pkg string }
+	var inputs []input
+	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if entry.IsDir() {
+			dir, err := filepath.Rel(root, name)
+			if err != nil {
+				return err
+			}
+			dir = filepath.ToSlash(dir)
+			if !selected.includes(dir) && !within(selected.dir, dir) {
+				return filepath.SkipDir
+			}
 			if name == root {
 				return nil
 			}
@@ -91,9 +92,45 @@ func scan(root string) (map[identity][]declaration, error) {
 		if err != nil {
 			return err
 		}
-		return scanFile(name, path.Join(module, filepath.ToSlash(dir)), index)
+		dir = filepath.ToSlash(dir)
+		if !selected.includes(dir) || !include(dir) {
+			return nil
+		}
+		inputs = append(inputs, input{name, path.Join(module, dir)})
+		return nil
 	})
-	return index, err
+	if err != nil {
+		return nil, err
+	}
+
+	indexes := make([]map[identity][]declaration, min(workers, len(inputs)))
+	for i := range indexes {
+		indexes[i] = make(map[identity][]declaration)
+	}
+	failures := make([]error, len(inputs))
+	parallel(len(inputs), workers, func(worker, i int) {
+		file := inputs[i]
+		failures[i] = scanFile(file.name, file.pkg, indexes[worker])
+	})
+	for _, err := range failures {
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if len(indexes) == 0 {
+		return nil, nil
+	}
+	index := indexes[0]
+	for _, local := range indexes[1:] {
+		for key, decls := range local {
+			if previous := index[key]; len(previous) != 0 {
+				decls = append(previous, decls...)
+			}
+			index[key] = decls
+		}
+	}
+	return index, nil
 }
 
 func scanFile(name, pkg string, index map[identity][]declaration) error {
@@ -194,49 +231,4 @@ func protectedDoc(doc *ast.CommentGroup) bool {
 		}
 	}
 	return false
-}
-
-func (file *sourceFile) write() error {
-	slices.SortFunc(file.edits, func(a, b edit) int { return a.start - b.start })
-	var result bytes.Buffer
-	offset := 0
-	for _, edit := range file.edits {
-		result.Write(file.data[offset:edit.start])
-		result.WriteString(edit.text)
-		offset = edit.end
-	}
-	result.Write(file.data[offset:])
-
-	current, err := os.ReadFile(file.path)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(current, file.data) {
-		return fmt.Errorf("%s changed during the scan", file.path)
-	}
-	info, err := os.Stat(file.path)
-	if err != nil {
-		return err
-	}
-	return writeAtomic(file.path, result.Bytes(), info.Mode().Perm())
-}
-
-// validDoc verifies that saved text consists of an attached documentation group.
-func validDoc(text string) bool {
-	const header = "package p\n"
-	if !strings.HasSuffix(text, "\n") {
-		return false
-	}
-	positions := token.NewFileSet()
-	file, err := parser.ParseFile(positions, "", header+text+"func f() {}\n", parser.ParseComments|parser.SkipObjectResolution)
-	if err != nil || len(file.Decls) != 1 || len(file.Comments) != 1 {
-		return false
-	}
-	decl, ok := file.Decls[0].(*ast.FuncDecl)
-	if !ok || decl.Name.Name != "f" || decl.Doc != file.Comments[0] {
-		return false
-	}
-	offset := positions.File(file.Pos()).Offset
-	return offset(decl.Pos()) == len(header)+len(text) &&
-		strings.TrimSpace(text[:offset(decl.Doc.Pos())-len(header)]) == ""
 }

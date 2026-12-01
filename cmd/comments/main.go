@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -8,7 +9,7 @@ import (
 	"gocomment-toggle/internal/comments"
 )
 
-const usage = "Usage: comments <hide|restore> (run from the Go module root)"
+const usage = "Usage: comments <hide|restore|toggle> [--dir path[/...]] (run from the Go module root)"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -19,11 +20,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, usage)
 		return 0
 	}
-	if len(args) != 1 || (args[0] != "hide" && args[0] != "restore") {
+	if len(args) == 0 || (args[0] != "hide" && args[0] != "restore" && args[0] != "toggle") {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
-	if err := comments.Run(".", args[0], stderr); err != nil {
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	flags.Usage = func() { fmt.Fprintln(stderr, usage) }
+	dir := flags.String("dir", "", "module-relative directory (append /... for subdirectories)")
+	if err := flags.Parse(args[1:]); err != nil {
+		if err == flag.ErrHelp {
+			return 0
+		}
+		return 2
+	}
+	if flags.NArg() != 0 {
+		flags.Usage()
+		return 2
+	}
+	if err := comments.Run(".", args[0], *dir, stderr); err != nil {
 		fmt.Fprintln(stderr, "comments:", err)
 		return 1
 	}
