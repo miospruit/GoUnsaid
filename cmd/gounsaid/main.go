@@ -6,10 +6,10 @@ import (
 	"io"
 	"os"
 
-	"gocomment-toggle/internal/comments"
+	"github.com/miospruit/GoUnsaid/internal/comments"
 )
 
-const usage = "Usage: comments <hide|restore|toggle> [--dir path[/...]] (run from the Go module root)"
+const usage = "Usage: gounsaid <hide|restore|toggle> [--dir path[/...]] (run from the Go module root)"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -39,7 +39,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if err := comments.Run(".", args[0], *dir, stderr); err != nil {
-		fmt.Fprintln(stderr, "comments:", err)
+		fmt.Fprintln(stderr, "gounsaid:", err)
 		return 1
 	}
 	return 0

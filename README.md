@@ -1,6 +1,6 @@
-# Go comment toggle
+# GoUnsaid
 
-`comments` temporarily moves Go documentation comments into a local JSON
+GoUnsaid temporarily moves Go documentation comments into a local JSON
 backup and restores them above their declarations.
 
 ## Install and run
@@ -8,7 +8,7 @@ backup and restores them above their declarations.
 Install or update the command from this checkout:
 
 ```sh
-go install ./cmd/comments
+go install ./cmd/gounsaid
 ```
 
 With the Go binary directory on your PATH, run from the target module's root,
@@ -16,17 +16,17 @@ where its `go.mod` lives.
 
 | Command | Effect |
 | --- | --- |
-| `comments hide` | Save and hide eligible documentation comments. |
-| `comments restore` | Restore eligible saved comments. |
-| `comments toggle` | Restore if the selected scope has saved comments. Otherwise hide. |
+| `gounsaid hide` | Save and hide eligible documentation comments. |
+| `gounsaid restore` | Restore eligible saved comments. |
+| `gounsaid toggle` | Restore if the selected scope has saved comments. Otherwise hide. |
 
 To work on a single package, pass its directory. Append `/...` to include
 subdirectories, for example when a service contains multiple packages.
 
 ```sh
-comments toggle --dir internal/storage
-comments hide --dir services/billing/...
-comments restore --dir services/billing/...
+gounsaid toggle --dir internal/storage
+gounsaid hide --dir services/billing/...
+gounsaid restore --dir services/billing/...
 ```
 
 Each scope determines its toggle state from its own entries in the module's
@@ -82,7 +82,7 @@ keep.
 After the final entry is restored, the CLI removes the backup. If a write
 fails, keep the backup and retry the command. If the process was forcibly stopped
 and left a `.go-comments.json.lock` directory, remove that empty directory
-only after confirming that no `comments` process is running.
+only after confirming that no `gounsaid` process is running.
 
 ## Try it on a small Go module
 
@@ -94,7 +94,7 @@ after hiding it, and after moving it to another file and restoring the comment.
 (
   set -eu
   demo=$(mktemp -d)
-  go build -o "$demo/comments" ./cmd/comments
+  go build -o "$demo/gounsaid" ./cmd/gounsaid
   cd "$demo"
   go mod init example.com/storage
 
@@ -114,14 +114,14 @@ GO
   printf '\nBefore (write.go)\n'
   cat write.go
 
-  ./comments hide
+  ./gounsaid hide
   printf '\nAfter hide (write.go)\n'
   cat write.go
   printf '\nBackup (.go-comments.json)\n'
   cat .go-comments.json
 
   mv write.go save.go
-  ./comments restore
+  ./gounsaid restore
   printf '\nAfter restore (save.go)\n'
   cat save.go
 
@@ -131,7 +131,7 @@ GO
 
 ## Develop and benchmark
 
-[cmd/comments](cmd/comments) contains the CLI entry point and flag handling.
+[cmd/gounsaid](cmd/gounsaid) contains the CLI entry point and flag handling.
 [internal/comments](internal/comments) contains the implementation and its tests.
 Within that package, `comments.go` coordinates commands, `source.go` discovers
 declarations, `edit.go` applies file edits, and `backup.go` handles saved

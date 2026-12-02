@@ -1,4 +1,4 @@
-module gocomment-toggle
+module github.com/miospruit/GoUnsaid
 
 go 1.27.4
 
